@@ -1,0 +1,264 @@
+﻿import json
+from contextlib import contextmanager
+import os
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Iterator
+
+import httpx
+from fastapi import FastAPI, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
+from pydantic import BaseModel, Field
+
+APP_DIR = Path(__file__).resolve().parent
+DEFAULT_DB = APP_DIR.parent / "data" / "maxpower.db"
+DB_PATH = Path(os.environ.get("DATABASE_PATH", str(DEFAULT_DB)))
+OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
+
+app = FastAPI(title="Max Power AI", version="1.0.0")
+app.add_middleware(
+    CORSMiddleware,
+    allow_origins=["http://localhost:5173", "http://127.0.0.1:5173"],
+    allow_origin_regex=r"http://(localhost|127\.0\.0\.1):\d+",
+    allow_credentials=True,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
+
+
+def now_utc() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def connect_db() -> sqlite3.Connection:
+    DB_PATH.parent.mkdir(parents=True, exist_ok=True)
+    connection = sqlite3.connect(DB_PATH)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    return connection
+
+
+@contextmanager
+def db_session() -> Iterator[sqlite3.Connection]:
+    connection = connect_db()
+    try:
+        yield connection
+        connection.commit()
+    except Exception:
+        connection.rollback()
+        raise
+    finally:
+        connection.close()
+
+
+def init_db() -> None:
+    with db_session() as connection:
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL DEFAULT 'New chat',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id INTEGER NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL,
+                FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_messages_conversation
+                ON messages(conversation_id, id);
+            """
+        )
+
+
+@app.on_event("startup")
+def on_startup() -> None:
+    init_db()
+
+
+class ChatRequest(BaseModel):
+    conversation_id: int
+    message: str = Field(min_length=1, max_length=16000)
+
+
+def conversation_dict(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "title": row["title"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok", "model": OLLAMA_MODEL}
+
+
+@app.get("/api/conversations")
+def list_conversations() -> list[dict[str, Any]]:
+    with db_session() as connection:
+        rows = connection.execute(
+            "SELECT id, title, created_at, updated_at "
+            "FROM conversations ORDER BY updated_at DESC, id DESC"
+        ).fetchall()
+    return [conversation_dict(row) for row in rows]
+
+
+@app.post("/api/conversations")
+def create_conversation() -> dict[str, Any]:
+    timestamp = now_utc()
+    with db_session() as connection:
+        cursor = connection.execute(
+            "INSERT INTO conversations (title, created_at, updated_at) VALUES (?, ?, ?)",
+            ("New chat", timestamp, timestamp),
+        )
+        row = connection.execute(
+            "SELECT id, title, created_at, updated_at FROM conversations WHERE id = ?",
+            (cursor.lastrowid,),
+        ).fetchone()
+    return conversation_dict(row)
+
+
+@app.get("/api/conversations/{conversation_id}/messages")
+def get_messages(conversation_id: int) -> list[dict[str, Any]]:
+    with db_session() as connection:
+        exists = connection.execute(
+            "SELECT 1 FROM conversations WHERE id = ?", (conversation_id,)
+        ).fetchone()
+        if not exists:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        rows = connection.execute(
+            "SELECT id, role, content, created_at FROM messages "
+            "WHERE conversation_id = ? ORDER BY id ASC",
+            (conversation_id,),
+        ).fetchall()
+    return [dict(row) for row in rows]
+
+
+@app.delete("/api/conversations/{conversation_id}")
+def delete_conversation(conversation_id: int) -> dict[str, bool]:
+    with db_session() as connection:
+        cursor = connection.execute(
+            "DELETE FROM conversations WHERE id = ?", (conversation_id,)
+        )
+        if cursor.rowcount == 0:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+    return {"deleted": True}
+
+
+def sse_event(name: str, payload: dict[str, Any]) -> str:
+    return f"event: {name}\ndata: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+
+@app.post("/api/chat/stream")
+async def stream_chat(request: ChatRequest) -> StreamingResponse:
+    prompt = request.message.strip()
+    if not prompt:
+        raise HTTPException(status_code=422, detail="Message cannot be empty")
+
+    timestamp = now_utc()
+    with db_session() as connection:
+        conversation = connection.execute(
+            "SELECT id, title FROM conversations WHERE id = ?",
+            (request.conversation_id,),
+        ).fetchone()
+        if not conversation:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+
+        count = connection.execute(
+            "SELECT COUNT(*) FROM messages WHERE conversation_id = ?",
+            (request.conversation_id,),
+        ).fetchone()[0]
+        connection.execute(
+            "INSERT INTO messages (conversation_id, role, content, created_at) "
+            "VALUES (?, 'user', ?, ?)",
+            (request.conversation_id, prompt, timestamp),
+        )
+        title = conversation["title"]
+        if count == 0:
+            title = " ".join(prompt.split())
+            if len(title) > 44:
+                title = title[:41].rstrip() + "..."
+        connection.execute(
+            "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+            (title, timestamp, request.conversation_id),
+        )
+        history = connection.execute(
+            "SELECT role, content FROM messages WHERE conversation_id = ? "
+            "ORDER BY id DESC LIMIT 24",
+            (request.conversation_id,),
+        ).fetchall()
+
+    messages = [
+        {"role": row["role"], "content": row["content"]}
+        for row in reversed(history)
+    ]
+
+    async def generate():
+        answer_parts: list[str] = []
+        try:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(180.0)) as client:
+                async with client.stream(
+                    "POST",
+                    OLLAMA_BASE_URL + "/api/chat",
+                    json={
+                        "model": OLLAMA_MODEL,
+                        "messages": messages,
+                        "stream": True,
+                    },
+                ) as response:
+                    response.raise_for_status()
+                    async for line in response.aiter_lines():
+                        if not line.strip():
+                            continue
+                        chunk = json.loads(line)
+                        content = chunk.get("message", {}).get("content", "")
+                        if content:
+                            answer_parts.append(content)
+                            yield sse_event("token", {"token": content})
+                        if chunk.get("done"):
+                            break
+
+            answer = "".join(answer_parts).strip()
+            if not answer:
+                answer = "The model returned an empty response. Please try again."
+                yield sse_event("token", {"token": answer})
+            finished_at = now_utc()
+            with db_session() as connection:
+                connection.execute(
+                    "INSERT INTO messages "
+                    "(conversation_id, role, content, created_at) VALUES (?, 'assistant', ?, ?)",
+                    (request.conversation_id, answer, finished_at),
+                )
+                connection.execute(
+                    "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                    (finished_at, request.conversation_id),
+                )
+            yield sse_event("done", {"ok": True})
+        except (httpx.HTTPError, json.JSONDecodeError, OSError):
+            message = (
+                "Couldn't connect to Ollama. Check that Ollama is running and "
+                "that qwen2.5:7b has been downloaded."
+            )
+            yield sse_event("error", {"message": message})
+
+    return StreamingResponse(
+        generate(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-cache",
+            "X-Accel-Buffering": "no",
+            "Connection": "keep-alive",
+        },
+    )
+
