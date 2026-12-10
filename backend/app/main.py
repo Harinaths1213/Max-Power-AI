@@ -1,4 +1,6 @@
-﻿import json
+﻿import base64
+import binascii
+import json
 from contextlib import contextmanager
 import os
 import sqlite3
@@ -71,6 +73,8 @@ def init_db() -> None:
                 role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
                 content TEXT NOT NULL,
                 created_at TEXT NOT NULL,
+                image_data TEXT,
+                image_mime_type TEXT,
                 FOREIGN KEY (conversation_id) REFERENCES conversations(id) ON DELETE CASCADE
             );
 
@@ -78,6 +82,11 @@ def init_db() -> None:
                 ON messages(conversation_id, id);
             """
         )
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(messages)").fetchall()}
+        if "image_data" not in columns:
+            connection.execute("ALTER TABLE messages ADD COLUMN image_data TEXT")
+        if "image_mime_type" not in columns:
+            connection.execute("ALTER TABLE messages ADD COLUMN image_mime_type TEXT")
 
 
 @app.on_event("startup")
@@ -88,6 +97,12 @@ def on_startup() -> None:
 class ChatRequest(BaseModel):
     conversation_id: int
     message: str = Field(min_length=1, max_length=16000)
+
+
+class SaveGeneratedImageRequest(BaseModel):
+    prompt: str = Field(min_length=1, max_length=16000)
+    image_data: str = Field(min_length=1, max_length=12000000)
+    mime_type: str = Field(default="image/jpeg", max_length=40)
 
 
 def conversation_dict(row: sqlite3.Row) -> dict[str, Any]:
@@ -138,11 +153,43 @@ def get_messages(conversation_id: int) -> list[dict[str, Any]]:
         if not exists:
             raise HTTPException(status_code=404, detail="Conversation not found")
         rows = connection.execute(
-            "SELECT id, role, content, created_at FROM messages "
+            "SELECT id, role, content, created_at, image_data, image_mime_type FROM messages "
             "WHERE conversation_id = ? ORDER BY id ASC",
             (conversation_id,),
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+@app.post("/api/conversations/{conversation_id}/images")
+def save_generated_image(conversation_id: int, request: SaveGeneratedImageRequest) -> dict[str, Any]:
+    if request.mime_type not in {"image/jpeg", "image/png", "image/webp"}:
+        raise HTTPException(status_code=415, detail="Unsupported image format")
+    try:
+        image_bytes = base64.b64decode(request.image_data, validate=True)
+    except (binascii.Error, ValueError):
+        raise HTTPException(status_code=422, detail="Invalid image data")
+    if len(image_bytes) > 8 * 1024 * 1024:
+        raise HTTPException(status_code=413, detail="Generated image is too large to save")
+    timestamp = now_utc()
+    prompt = request.prompt.strip()
+    assistant_content = "Here is your generated image."
+    with db_session() as connection:
+        conversation = connection.execute("SELECT title FROM conversations WHERE id = ?", (conversation_id,)).fetchone()
+        if not conversation:
+            raise HTTPException(status_code=404, detail="Conversation not found")
+        count = connection.execute("SELECT COUNT(*) FROM messages WHERE conversation_id = ?", (conversation_id,)).fetchone()[0]
+        connection.execute("INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?, 'user', ?, ?)", (conversation_id, prompt, timestamp))
+        cursor = connection.execute(
+            "INSERT INTO messages (conversation_id, role, content, created_at, image_data, image_mime_type) VALUES (?, 'assistant', ?, ?, ?, ?)",
+            (conversation_id, assistant_content, timestamp, request.image_data, request.mime_type),
+        )
+        title = conversation["title"]
+        if count == 0:
+            title = " ".join(prompt.split())
+            if len(title) > 44:
+                title = title[:41].rstrip() + "..."
+        connection.execute("UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?", (title, timestamp, conversation_id))
+    return {"id": cursor.lastrowid, "role": "assistant", "content": assistant_content, "created_at": timestamp, "image_data": request.image_data, "image_mime_type": request.mime_type}
 
 
 @app.delete("/api/conversations/{conversation_id}")

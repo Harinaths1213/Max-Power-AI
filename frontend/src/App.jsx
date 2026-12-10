@@ -10,7 +10,10 @@ import {
   CircleHelp,
   Code2,
   Lightbulb,
+  ImagePlus,
   LoaderCircle,
+  Mic,
+  MicOff,
   MessageSquare,
   PanelLeft,
   Pin,
@@ -23,6 +26,7 @@ import {
 } from "lucide-react";
 
 const API_BASE = import.meta.env.VITE_API_BASE_URL || "/api";
+const IMAGE_API_BASE = import.meta.env.VITE_IMAGE_API_URL || "https://max-power-ai-images.harinaths1312.workers.dev";
 
 async function api(path, options) {
   const response = await fetch(API_BASE + path, {
@@ -52,6 +56,10 @@ const suggestions = [
   { icon: CircleHelp, label: "Help me plan my next steps", prompt: "Help me plan my next steps for a goal. Ask me what I want to accomplish." },
 ];
 
+function isImageGenerationRequest(text) {
+  return /\b(?:generate|create|draw|make|render|show|give|produce|need|want)\b[\s\S]{0,120}\b(?:image|picture|photo|illustration|artwork|painting|3d|render)\b/i.test(text);
+}
+
 function readLocal(key, fallback) {
   try {
     const value = localStorage.getItem(key);
@@ -75,6 +83,9 @@ function App() {
   const [input, setInput] = useState("");
   const [isStreaming, setIsStreaming] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
+  const [isGeneratingImage, setIsGeneratingImage] = useState(false);
+  const [imageMode, setImageMode] = useState(false);
+  const [isListening, setIsListening] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
   const [activeSection, setActiveSection] = useState("new");
@@ -86,6 +97,7 @@ function App() {
   const [loadError, setLoadError] = useState("");
   const [streamError, setStreamError] = useState("");
   const textareaRef = useRef(null);
+  const recognitionRef = useRef(null);
   const scrollRef = useRef(null);
   const skipNextLoadRef = useRef(null);
   const sendLockRef = useRef(false);
@@ -148,6 +160,15 @@ function App() {
     if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
   }, [messages, isLoadingHistory]);
 
+  useEffect(() => () => {
+    const recognition = recognitionRef.current;
+    if (recognition) {
+      recognition.onend = null;
+      recognition.abort();
+      recognitionRef.current = null;
+    }
+  }, []);
+
   useEffect(() => {
     function onShortcut(event) {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "k") {
@@ -166,6 +187,7 @@ function App() {
     setActiveConversationId(null);
     setMessages([]);
     setInput("");
+    setImageMode(false);
     if (textareaRef.current) textareaRef.current.style.height = "35px";
     setStreamError("");
     setLoadError("");
@@ -189,9 +211,12 @@ function App() {
 
   async function sendMessage(overrideText) {
     const text = (overrideText === undefined ? input : overrideText).trim();
+    const generateImage = imageMode || isImageGenerationRequest(text);
     if (!text || sendLockRef.current || isLoadingHistory) return;
     sendLockRef.current = true;
     setIsStreaming(true);
+    setIsGeneratingImage(generateImage);
+    if (generateImage) setImageMode(false);
     setInput("");
     if (textareaRef.current) textareaRef.current.style.height = "35px";
     setStreamError("");
@@ -217,6 +242,40 @@ function App() {
         userMessage,
         { id: assistantId, role: "assistant", content: "", pending: true },
       ]);
+
+      if (generateImage) {
+        if (!IMAGE_API_BASE) throw new Error("Image generation is not configured for this deployment.");
+        const imageResponse = await fetch(IMAGE_API_BASE, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ prompt: text }),
+        });
+        let imageResult = {};
+        try { imageResult = await imageResponse.json(); } catch { /* Keep the fallback below. */ }
+        if (!imageResponse.ok) throw new Error(imageResult.error || "The image generator could not complete this request.");
+        if (!imageResult.image) throw new Error("The image generator returned no image. Please try again.");
+
+        const generatedMessage = {
+          id: assistantId,
+          role: "assistant",
+          content: "Here is your generated image.",
+          image_data: imageResult.image,
+          image_mime_type: imageResult.mime_type || "image/jpeg",
+          pending: false,
+        };
+        setMessages((items) => items.map((item) => item.id === assistantId ? generatedMessage : item));
+        try {
+          await api(`/conversations/${conversationId}/images`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ prompt: text, image_data: imageResult.image, mime_type: imageResult.mime_type || "image/jpeg" }),
+          });
+          setConversations(await api("/conversations"));
+        } catch {
+          setStreamError("The image was generated, but could not be saved to conversation history.");
+        }
+        return;
+      }
 
       const response = await fetch(API_BASE + "/chat/stream", {
         method: "POST",
@@ -286,7 +345,7 @@ function App() {
             ? {
                 ...item,
                 pending: false,
-                content: item.content || "I couldn't complete that response. Please check that Ollama is running and try again.",
+                content: item.content || (generateImage ? "I could not generate the image. Please try again in a moment." : "I couldn't complete that response. Please check that Ollama is running and try again."),
               }
             : item,
         ));
@@ -294,7 +353,66 @@ function App() {
     } finally {
       sendLockRef.current = false;
       setIsStreaming(false);
+      setIsGeneratingImage(false);
       if (textareaRef.current) textareaRef.current.focus();
+    }
+  }
+
+  function toggleVoiceInput() {
+    if (isListening) {
+      recognitionRef.current?.stop();
+      return;
+    }
+
+    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) {
+      setStreamError("Voice dictation is not supported in this browser. Try Chrome or Edge.");
+      return;
+    }
+
+    const recognition = new SpeechRecognition();
+    recognition.lang = navigator.language || "en-US";
+    recognition.continuous = false;
+    recognition.interimResults = false;
+    recognition.onstart = () => {
+      setStreamError("");
+      setIsListening(true);
+    };
+    recognition.onresult = (event) => {
+      const transcript = Array.from(event.results || [])
+        .map((result) => result[0]?.transcript || "")
+        .join(" ")
+        .trim();
+      if (!transcript) return;
+      setInput((current) => `${current}${current && !/\s$/.test(current) ? " " : ""}${transcript}`);
+      window.requestAnimationFrame(() => {
+        const textarea = textareaRef.current;
+        if (!textarea) return;
+        textarea.style.height = "auto";
+        textarea.style.height = Math.min(textarea.scrollHeight, 180) + "px";
+      });
+    };
+    recognition.onerror = (event) => {
+      setIsListening(false);
+      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        setStreamError("Microphone access was blocked. Allow microphone access for this site in your browser settings.");
+      } else if (event.error === "no-speech") {
+        setStreamError("No speech was heard. Tap the microphone and try again.");
+      } else {
+        setStreamError("Voice input could not start. Please try again.");
+      }
+    };
+    recognition.onend = () => {
+      setIsListening(false);
+      if (recognitionRef.current === recognition) recognitionRef.current = null;
+    };
+    recognitionRef.current = recognition;
+    try {
+      recognition.start();
+    } catch {
+      recognitionRef.current = null;
+      setIsListening(false);
+      setStreamError("Voice input could not start. Please try again.");
     }
   }
 
@@ -512,10 +630,16 @@ function App() {
                     <div className="message-body">
                       <div className="message-author">{message.role === "user" ? "You" : "Max Power AI"}</div>
                       {message.pending && !message.content ? (
-                        <div className="thinking-indicator"><LoaderCircle size={15} />Thinking through it…</div>
+                        <div className="thinking-indicator"><LoaderCircle size={15} />{isGeneratingImage ? "Creating your image..." : "Thinking through it..."}</div>
                       ) : (
                         <div className="message-text">
                           <ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown>
+                          {message.image_data && (
+                            <div className="generated-image">
+                              <img src={`data:${message.image_mime_type || "image/jpeg"};base64,${message.image_data}`} alt="AI-generated image" />
+                              <a href={`data:${message.image_mime_type || "image/jpeg"};base64,${message.image_data}`} download={`max-power-ai-image-${message.id}.jpg`}>Download image</a>
+                            </div>
+                          )}
                         </div>
                       )}
                     </div>
@@ -534,10 +658,32 @@ function App() {
                   value={input}
                   onChange={handleInputChange}
                   onKeyDown={handleComposerKeyDown}
-                  placeholder="Message Max Power AI…"
+                  placeholder={imageMode ? "Describe the image to create..." : "Message Max Power AI."}
                   rows={1}
                   aria-label="Message"
                 />
+                <button
+                  type="button"
+                  className={`image-mode-button${imageMode ? " active" : ""}`}
+                  onClick={() => setImageMode((value) => !value)}
+                  disabled={isStreaming || isLoadingHistory}
+                  aria-label={imageMode ? "Turn off image generation mode" : "Turn on image generation mode"}
+                  aria-pressed={imageMode}
+                  title={imageMode ? "Image generation mode is on" : "Generate an image"}
+                >
+                  <ImagePlus size={18} />
+                </button>
+                <button
+                  type="button"
+                  className={`mic-button${isListening ? " listening" : ""}`}
+                  onClick={toggleVoiceInput}
+                  disabled={isStreaming || isLoadingHistory}
+                  aria-label={isListening ? "Stop voice input" : "Start voice input"}
+                  aria-pressed={isListening}
+                  title={isListening ? "Stop voice input" : "Voice input uses browser speech recognition"}
+                >
+                  {isListening ? <MicOff size={18} /> : <Mic size={18} />}
+                </button>
                 <button
                   className="send-button"
                   onClick={() => sendMessage()}
@@ -548,7 +694,7 @@ function App() {
                   {isStreaming ? <LoaderCircle size={17} className="animate-spin" /> : <ArrowUp size={18} />}
                 </button>
               </div>
-              <div className="composer-caption">AI can make mistakes. Your conversations are stored locally.</div>
+              <div className="composer-caption">AI can make mistakes. Dictation uses browser speech recognition.</div>
             </div>
           </div>
         </div>
