@@ -1,6 +1,8 @@
 ﻿import { useEffect, useRef, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
+import WorkspacePanel, { NAV_ITEMS } from "./WorkspacePanels";
+import SettingsDialog from "./SettingsDialog";
 import {
   ArrowUp,
   Bot,
@@ -11,6 +13,7 @@ import {
   LoaderCircle,
   MessageSquare,
   PanelLeft,
+  Pin,
   Plus,
   Sparkles,
   Trash2,
@@ -49,6 +52,15 @@ const suggestions = [
   { icon: CircleHelp, label: "Help me plan my next steps", prompt: "Help me plan my next steps for a goal. Ask me what I want to accomplish." },
 ];
 
+function readLocal(key, fallback) {
+  try {
+    const value = localStorage.getItem(key);
+    return value === null ? fallback : JSON.parse(value);
+  } catch {
+    return fallback;
+  }
+}
+
 function localId(prefix) {
   if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") {
     return prefix + globalThis.crypto.randomUUID();
@@ -64,12 +76,32 @@ function App() {
   const [isStreaming, setIsStreaming] = useState(false);
   const [isLoadingHistory, setIsLoadingHistory] = useState(false);
   const [sidebarOpen, setSidebarOpen] = useState(false);
+  const [sidebarCollapsed, setSidebarCollapsed] = useState(false);
+  const [activeSection, setActiveSection] = useState("new");
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [theme, setTheme] = useState(() => readLocal("maxpower.theme.v2", "dark"));
+  const [displayName, setDisplayName] = useState(() => readLocal("maxpower.displayName", "Local user"));
+  const [pinnedIds, setPinnedIds] = useState(() => readLocal("maxpower.pinned", []));
   const [loadError, setLoadError] = useState("");
   const [streamError, setStreamError] = useState("");
   const textareaRef = useRef(null);
   const scrollRef = useRef(null);
   const skipNextLoadRef = useRef(null);
   const sendLockRef = useRef(false);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    localStorage.setItem("maxpower.theme.v2", JSON.stringify(theme));
+  }, [theme]);
+
+  useEffect(() => {
+    localStorage.setItem("maxpower.displayName", JSON.stringify(displayName));
+  }, [displayName]);
+
+  useEffect(() => {
+    localStorage.setItem("maxpower.pinned", JSON.stringify(pinnedIds));
+  }, [pinnedIds]);
 
   useEffect(() => {
     let cancelled = false;
@@ -129,6 +161,8 @@ function App() {
 
   function startNewChat() {
     if (isStreaming) return;
+    setActiveSection("new");
+    setProfileOpen(false);
     setActiveConversationId(null);
     setMessages([]);
     setInput("");
@@ -280,64 +314,132 @@ function App() {
 
   function selectConversation(id) {
     if (isStreaming) return;
+    setActiveSection("new");
     setLoadError("");
     setStreamError("");
     setActiveConversationId(id);
     setSidebarOpen(false);
   }
 
+  function startPrompt(prompt) {
+    startNewChat();
+    setInput(prompt);
+    window.setTimeout(() => textareaRef.current?.focus(), 0);
+  }
+
+  function togglePin(id) {
+    setPinnedIds((current) => current.includes(id) ? current.filter((item) => item !== id) : [id, ...current]);
+  }
+
+  async function clearAllConversations() {
+    if (!window.confirm("Delete all conversations? This cannot be undone.")) return;
+    try {
+      await Promise.all(conversations.map((item) => api("/conversations/" + item.id, { method: "DELETE" })));
+      setConversations([]);
+      setPinnedIds([]);
+      setActiveConversationId(null);
+      setMessages([]);
+      setSettingsOpen(false);
+      setLoadError("");
+    } catch (error) {
+      setLoadError(error.message);
+    }
+  }
+
+  async function exportConversations() {
+    try {
+      const data = await Promise.all(conversations.map(async (item) => ({
+        ...item,
+        messages: await api("/conversations/" + item.id + "/messages"),
+      })));
+      const file = new Blob([JSON.stringify(data, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(file);
+      const link = document.createElement("a");
+      link.href = url;
+      link.download = "max-power-ai-conversations.json";
+      link.click();
+      URL.revokeObjectURL(url);
+    } catch (error) {
+      setLoadError(error.message);
+      setSettingsOpen(false);
+    }
+  }
+
   const activeConversation = conversations.find((item) => item.id === activeConversationId);
+  const pinnedConversations = conversations.filter((item) => pinnedIds.includes(item.id));
+  const recentConversations = conversations.filter((item) => !pinnedIds.includes(item.id));
+  const activeSectionTitle = NAV_ITEMS.find((item) => item.id === activeSection)?.label || "New";
 
   return (
-    <div className="app-shell">
+    <div className={"app-shell claude-shell theme-" + theme}>
       <button
         className={"mobile-backdrop " + (sidebarOpen ? "visible" : "")}
         aria-label="Close navigation"
         onClick={() => setSidebarOpen(false)}
       />
-      <aside className={"sidebar " + (sidebarOpen ? "open" : "")}>
+      <aside className={"sidebar claude-sidebar " + (sidebarOpen ? "open " : "") + (sidebarCollapsed ? "collapsed" : "")}>
         <div className="brand-row">
           <div className="brand-mark"><Zap size={19} fill="currentColor" /></div>
-          <div className="flex-1">
+          <div className="brand-copy">
             <div className="brand-name">Max Power AI</div>
             <div className="brand-caption">Your local AI workspace</div>
           </div>
-          <button className="icon-button md:hidden" onClick={() => setSidebarOpen(false)} aria-label="Close sidebar">
-            <X size={17} />
+          <button className="icon-button sidebar-collapse-button" onClick={() => setSidebarCollapsed((value) => !value)} aria-label={sidebarCollapsed ? "Expand sidebar" : "Collapse sidebar"} title="Collapse sidebar">
+            <PanelLeft size={17} />
           </button>
+          <button className="icon-button sidebar-close-button" onClick={() => setSidebarOpen(false)} aria-label="Close sidebar"><X size={17} /></button>
         </div>
 
-        <button className="new-chat-button" onClick={startNewChat}>
+        <button className={"new-chat-button " + (activeSection === "new" ? "selected" : "")} onClick={startNewChat}>
           <Plus size={17} />
-          <span>New chat</span>
-          <span className="shortcut">⌘ K</span>
+          <span>New</span>
+          <span className="shortcut">Ctrl K</span>
         </button>
 
-        <div className="history-heading"><span>Your chats</span><ChevronDown size={13} /></div>
-        <div className="conversation-list">
-          {conversations.length === 0 ? (
-            <div className="empty-history">Your conversations will appear here.</div>
-          ) : conversations.map((conversation) => (
-            <div
-              className={"conversation-row " + (activeConversationId === conversation.id ? "active" : "")}
-              key={conversation.id}
+        <nav className="workspace-nav" aria-label="Workspace">
+          {NAV_ITEMS.map(({ id, label, icon: Icon, badge }) => (
+            <button
+              key={id}
+              className={"workspace-nav-item " + (activeSection === id ? "selected" : "")}
+              onClick={() => { setActiveSection(id); setSidebarOpen(false); setProfileOpen(false); }}
+              title={label}
             >
-              <button
-                className="conversation-select"
-                onClick={() => selectConversation(conversation.id)}
-                title={conversation.title}
-                disabled={isStreaming}
-              >
+              <Icon size={17} />
+              <span>{label}</span>
+              {badge && <small>{badge}</small>}
+            </button>
+          ))}
+        </nav>
+
+        <div className="sidebar-section-label">Pinned</div>
+        <div className="sidebar-mini-list">
+          {pinnedConversations.length ? pinnedConversations.map((conversation) => (
+            <div className="sidebar-mini-row" key={conversation.id}>
+              <button onClick={() => selectConversation(conversation.id)} title={conversation.title}>
+                <MessageSquare size={15} /><span>{conversation.title}</span>
+              </button>
+              <button className="mini-pin-button" onClick={() => togglePin(conversation.id)} aria-label="Unpin conversation" title="Unpin"><Pin size={13} /></button>
+            </div>
+          )) : <div className="sidebar-hint">Pin a chat to keep it here.</div>}
+        </div>
+
+        <div className="sidebar-section-label recent-label">Recents</div>
+        <div className="conversation-list">
+          {recentConversations.length === 0 ? (
+            <div className="empty-history">Your conversations will appear here.</div>
+          ) : recentConversations.map((conversation) => (
+            <div className={"conversation-row " + (activeConversationId === conversation.id ? "active" : "")} key={conversation.id}>
+              <button className="conversation-select" onClick={() => selectConversation(conversation.id)} title={conversation.title} disabled={isStreaming}>
                 <MessageSquare size={15} />
                 <span>{conversation.title}</span>
               </button>
               <button
-                className="delete-conversation"
-                onClick={() => removeConversation(conversation.id)}
-                aria-label={"Delete " + conversation.title}
-                title="Delete conversation"
-                disabled={isStreaming}
-              >
+                className="pin-conversation"
+                onClick={() => togglePin(conversation.id)}
+                aria-label="Pin conversation"
+                title="Pin"
+              ><Pin size={13} /></button>
+              <button className="delete-conversation" onClick={() => removeConversation(conversation.id)} aria-label={"Delete " + conversation.title} title="Delete conversation" disabled={isStreaming}>
                 <Trash2 size={14} />
               </button>
             </div>
@@ -345,27 +447,36 @@ function App() {
         </div>
 
         <div className="sidebar-footer">
-          <div className="local-badge"><Bot size={16} /></div>
-          <div>
-            <div className="footer-label">Private by design</div>
-            <div className="footer-sub">Powered by your local model</div>
-          </div>
+          {profileOpen && (
+            <div className="profile-menu">
+              <div className="profile-menu-heading"><strong>{displayName || "Local user"}</strong><small>Private local workspace</small></div>
+              <button onClick={() => { setSettingsOpen(true); setProfileOpen(false); }}>Settings</button>
+              <button onClick={() => { setSettingsOpen(true); setProfileOpen(false); }}>Model and data controls</button>
+              <div className="profile-menu-note">Powered by your local model</div>
+            </div>
+          )}
+          <button className="profile-button" onClick={() => setProfileOpen((value) => !value)} aria-expanded={profileOpen}>
+            <span className="profile-avatar">{(displayName || "M").trim().slice(0, 1).toUpperCase()}</span>
+            <span className="profile-copy"><strong>{displayName || "Local user"}</strong><small>Local workspace</small></span>
+            <ChevronDown size={15} />
+          </button>
         </div>
       </aside>
 
       <main className="main-panel">
         <header className="topbar">
           <div className="topbar-left">
-            <button className="icon-button" onClick={() => setSidebarOpen(true)} aria-label="Open navigation">
+            <button className="icon-button" onClick={() => { if (window.matchMedia("(max-width: 760px)").matches) setSidebarOpen(true); else setSidebarCollapsed((value) => !value); }} aria-label="Toggle navigation">
               <PanelLeft size={18} />
             </button>
-            <span className="top-title">{activeConversation?.title || "New conversation"}</span>
+            <span className="top-title">{activeConversation?.title || (activeSection === "new" ? "New conversation" : activeSectionTitle)}</span>
           </div>
           <div className="topbar-right">
             <div className="model-pill"><span className="status-dot" />Qwen2.5 <span className="hidden sm:inline">· Local</span></div>
           </div>
         </header>
 
+{activeSection === "new" ? (
         <div className="content-scroll" ref={scrollRef}>
           <div className="conversation-content">
             {isLoadingHistory ? (
@@ -441,7 +552,26 @@ function App() {
             </div>
           </div>
         </div>
+        ) : (
+          <WorkspacePanel
+            section={activeSection}
+            conversations={conversations}
+            messages={messages}
+            onSelectConversation={selectConversation}
+            onStartPrompt={startPrompt}
+          />
+        )}
       </main>
+      <SettingsDialog
+        open={settingsOpen}
+        onClose={() => setSettingsOpen(false)}
+        displayName={displayName}
+        setDisplayName={setDisplayName}
+        theme={theme}
+        setTheme={setTheme}
+        onClearHistory={clearAllConversations}
+        onExportData={exportConversations}
+      />
     </div>
   );
 }
