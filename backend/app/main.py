@@ -19,6 +19,9 @@ DEFAULT_DB = APP_DIR.parent / "data" / "maxpower.db"
 DB_PATH = Path(os.environ.get("DATABASE_PATH", str(DEFAULT_DB)))
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
 OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
+OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "15m")
+OLLAMA_NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "4096"))
+OLLAMA_NUM_PREDICT = int(os.environ.get("OLLAMA_NUM_PREDICT", "512"))
 
 app = FastAPI(title="Max Power AI", version="1.0.0")
 app.add_middleware(
@@ -242,7 +245,7 @@ async def stream_chat(request: ChatRequest) -> StreamingResponse:
         )
         history = connection.execute(
             "SELECT role, content FROM messages WHERE conversation_id = ? "
-            "ORDER BY id DESC LIMIT 24",
+            "ORDER BY id DESC LIMIT 12",
             (request.conversation_id,),
         ).fetchall()
 
@@ -262,6 +265,11 @@ async def stream_chat(request: ChatRequest) -> StreamingResponse:
                         "model": OLLAMA_MODEL,
                         "messages": messages,
                         "stream": True,
+                        "keep_alive": OLLAMA_KEEP_ALIVE,
+                        "options": {
+                            "num_ctx": OLLAMA_NUM_CTX,
+                            "num_predict": OLLAMA_NUM_PREDICT,
+                        },
                     },
                 ) as response:
                     response.raise_for_status()
