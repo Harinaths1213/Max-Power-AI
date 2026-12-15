@@ -1,4 +1,4 @@
-﻿import base64
+import base64
 import binascii
 import json
 from contextlib import contextmanager
@@ -17,8 +17,13 @@ from pydantic import BaseModel, Field
 APP_DIR = Path(__file__).resolve().parent
 DEFAULT_DB = APP_DIR.parent / "data" / "maxpower.db"
 DB_PATH = Path(os.environ.get("DATABASE_PATH", str(DEFAULT_DB)))
-OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434").rstrip("/")
-OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:7b")
+IS_RENDER = os.environ.get("RENDER", "").strip().lower() == "true"
+DEFAULT_RENDER_OLLAMA_BASE_URL = "https://dorsal-placate-jockey.ngrok-free.dev"
+OLLAMA_BASE_URL = os.environ.get(
+    "OLLAMA_BASE_URL",
+    DEFAULT_RENDER_OLLAMA_BASE_URL if IS_RENDER else "http://localhost:11434",
+).rstrip("/")
+OLLAMA_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:7b").strip().lstrip("-").strip()
 OLLAMA_KEEP_ALIVE = os.environ.get("OLLAMA_KEEP_ALIVE", "15m")
 OLLAMA_NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "4096"))
 OLLAMA_NUM_PREDICT = int(os.environ.get("OLLAMA_NUM_PREDICT", "512"))
@@ -257,7 +262,7 @@ async def stream_chat(request: ChatRequest) -> StreamingResponse:
     async def generate():
         answer_parts: list[str] = []
         try:
-            async with httpx.AsyncClient(timeout=httpx.Timeout(180.0)) as client:
+            async with httpx.AsyncClient(timeout=httpx.Timeout(180.0), headers={"ngrok-skip-browser-warning": "1"}) as client:
                 async with client.stream(
                     "POST",
                     OLLAMA_BASE_URL + "/api/chat",
@@ -302,8 +307,8 @@ async def stream_chat(request: ChatRequest) -> StreamingResponse:
             yield sse_event("done", {"ok": True})
         except (httpx.HTTPError, json.JSONDecodeError, OSError):
             message = (
-                "Couldn't connect to Ollama. Check that Ollama is running and "
-                "that qwen2.5:7b has been downloaded."
+                f"Could not reach the Ollama server at {OLLAMA_BASE_URL}. "
+                "Make sure this PC is online, Ollama is running, and its tunnel is active."
             )
             yield sse_event("error", {"message": message})
 

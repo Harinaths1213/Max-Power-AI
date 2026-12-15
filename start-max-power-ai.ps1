@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Stop"
 $projectRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $stateDir = Join-Path $env:LOCALAPPDATA "MaxPowerAI"
 New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
@@ -6,7 +6,7 @@ New-Item -ItemType Directory -Force -Path $stateDir | Out-Null
 function Test-Endpoint {
     param([string]$Url)
     try {
-        Invoke-RestMethod -Uri $Url -TimeoutSec 3 | Out-Null
+        Invoke-RestMethod -Uri $Url -Headers @{"ngrok-skip-browser-warning"="1"} -TimeoutSec 3 | Out-Null
         return $true
     } catch {
         return $false
@@ -47,27 +47,45 @@ if (-not (Test-Endpoint $apiUrl)) {
 }
 
 $expectedUrl = "https://dorsal-placate-jockey.ngrok-free.dev"
+$upstreamUrl = "http://localhost:11434"
 $ngrokExe = Join-Path $env:LOCALAPPDATA "Programs\ngrok\ngrok.exe"
+$trafficPolicyPath = Join-Path $projectRoot "traffic-policy.yml"
+$ngrokPidPath = Join-Path $stateDir "ngrok.pid"
 if (-not (Test-Path $ngrokExe)) { throw "ngrok is not installed." }
+if (-not (Test-Path $trafficPolicyPath)) { throw "The ngrok Ollama host-header policy is missing." }
+
 $hasExpectedTunnel = $false
 try {
     $tunnelList = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" -TimeoutSec 2
-    $hasExpectedTunnel = @($tunnelList.tunnels | Where-Object { $_.public_url -eq $expectedUrl }).Count -gt 0
+    $hasExpectedTunnel = @($tunnelList.tunnels | Where-Object { $_.public_url -eq $expectedUrl -and $_.config.addr -eq $upstreamUrl }).Count -gt 0
 } catch {}
+if ($hasExpectedTunnel -and -not (Test-Endpoint ($expectedUrl + "/api/tags"))) {
+    $hasExpectedTunnel = $false
+}
 if (-not $hasExpectedTunnel) {
-    Start-Process -FilePath $ngrokExe -ArgumentList @("http", "8000", "--url", $expectedUrl) -WorkingDirectory $projectRoot -WindowStyle Hidden -RedirectStandardOutput (Join-Path $stateDir "ngrok.log") -RedirectStandardError (Join-Path $stateDir "ngrok-error.log")
+    if (Test-Path $ngrokPidPath) {
+        try {
+            $oldPid = [int](Get-Content -LiteralPath $ngrokPidPath -Raw)
+            $oldAgent = Get-Process -Id $oldPid -ErrorAction SilentlyContinue
+            if ($oldAgent -and $oldAgent.Path -eq $ngrokExe) { Stop-Process -Id $oldPid -Force }
+        } catch {}
+    }
+    $ngrokArguments = @("http", "11434", "--url", $expectedUrl, "--traffic-policy-file", ('"' + $trafficPolicyPath + '"'))
+    $ngrokProcess = Start-Process -FilePath $ngrokExe -ArgumentList $ngrokArguments -WorkingDirectory $projectRoot -WindowStyle Hidden -PassThru -RedirectStandardOutput (Join-Path $stateDir "ngrok.log") -RedirectStandardError (Join-Path $stateDir "ngrok-error.log")
+    Set-Content -LiteralPath $ngrokPidPath -Value $ngrokProcess.Id -Encoding ASCII
     $tunnelReady = $false
     for ($attempt = 0; $attempt -lt 30; $attempt++) {
         try {
             $tunnelList = Invoke-RestMethod -Uri "http://127.0.0.1:4040/api/tunnels" -TimeoutSec 2
-            if (@($tunnelList.tunnels | Where-Object { $_.public_url -eq $expectedUrl }).Count -gt 0) {
+            $matches = @($tunnelList.tunnels | Where-Object { $_.public_url -eq $expectedUrl -and $_.config.addr -eq $upstreamUrl })
+            if ($matches.Count -gt 0 -and (Test-Endpoint ($expectedUrl + "/api/tags"))) {
                 $tunnelReady = $true
                 break
             }
         } catch {}
         Start-Sleep -Seconds 1
     }
-    if (-not $tunnelReady) { throw "ngrok did not open the public API tunnel. See $stateDir\ngrok-error.log" }
+    if (-not $tunnelReady) { throw "The Ollama tunnel is not responding. See $stateDir\ngrok-error.log" }
 }
 
-Write-Output "Max Power AI services are running. Public API: $expectedUrl"
+Write-Output "The Ollama tunnel is ready at $expectedUrl"
