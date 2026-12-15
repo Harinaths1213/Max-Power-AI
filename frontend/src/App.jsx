@@ -25,7 +25,8 @@ import {
   Zap,
 } from "lucide-react";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL || "/api";
+const API_BASE = import.meta.env.VITE_API_BASE_URL
+  || (import.meta.env.PROD ? "https://max-power-ai.onrender.com/api" : "/api");
 const IMAGE_API_BASE = import.meta.env.VITE_IMAGE_API_URL || "https://max-power-ai-images.harinaths1312.workers.dev";
 
 async function api(path, options) {
@@ -148,7 +149,13 @@ function App() {
         if (!cancelled) setMessages(items);
       })
       .catch((error) => {
-        if (!cancelled) setLoadError(error.message);
+        if (!cancelled && error.message === "Conversation not found") {
+          setConversations((items) => items.filter((item) => item.id !== activeConversationId));
+          setActiveConversationId((current) => current === activeConversationId ? null : current);
+          setLoadError("This conversation expired after a server restart. Start a new chat to continue.");
+        } else if (!cancelled) {
+          setLoadError(error.message);
+        }
       })
       .finally(() => {
         if (!cancelled) setIsLoadingHistory(false);
@@ -313,6 +320,13 @@ function App() {
           ));
         } else if (eventName === "error") {
           throw new Error(payload.message || "The model could not complete this response.");
+        } else if (eventName === "conversation") {
+          if (payload.id !== activeConversationId) skipNextLoadRef.current = payload.id;
+          setConversations((items) => [
+            payload,
+            ...items.filter((item) => item.id !== payload.id),
+          ]);
+          setActiveConversationId(payload.id);
         } else if (eventName === "done") {
           setMessages((items) => items.map((item) =>
             item.id === assistantId ? { ...item, pending: false } : item,

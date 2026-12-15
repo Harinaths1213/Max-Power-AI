@@ -127,6 +127,11 @@ def health() -> dict[str, str]:
     return {"status": "ok", "model": OLLAMA_MODEL}
 
 
+@app.get("/")
+def root() -> dict[str, str]:
+    return {"name": "Max Power AI API", "status": "ok", "health": "/api/health"}
+
+
 @app.get("/api/conversations")
 def list_conversations() -> list[dict[str, Any]]:
     with db_session() as connection:
@@ -227,17 +232,23 @@ async def stream_chat(request: ChatRequest) -> StreamingResponse:
             "SELECT id, title FROM conversations WHERE id = ?",
             (request.conversation_id,),
         ).fetchone()
-        if not conversation:
-            raise HTTPException(status_code=404, detail="Conversation not found")
+        recovered_conversation = conversation is None
+        if recovered_conversation:
+            cursor = connection.execute(
+                "INSERT INTO conversations (title, created_at, updated_at) VALUES (?, ?, ?)",
+                ("New chat", timestamp, timestamp),
+            )
+            conversation = {"id": cursor.lastrowid, "title": "New chat"}
+        conversation_id = conversation["id"]
 
         count = connection.execute(
             "SELECT COUNT(*) FROM messages WHERE conversation_id = ?",
-            (request.conversation_id,),
+            (conversation_id,),
         ).fetchone()[0]
         connection.execute(
             "INSERT INTO messages (conversation_id, role, content, created_at) "
             "VALUES (?, 'user', ?, ?)",
-            (request.conversation_id, prompt, timestamp),
+            (conversation_id, prompt, timestamp),
         )
         title = conversation["title"]
         if count == 0:
@@ -246,12 +257,12 @@ async def stream_chat(request: ChatRequest) -> StreamingResponse:
                 title = title[:41].rstrip() + "..."
         connection.execute(
             "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
-            (title, timestamp, request.conversation_id),
+            (title, timestamp, conversation_id),
         )
         history = connection.execute(
             "SELECT role, content FROM messages WHERE conversation_id = ? "
             "ORDER BY id DESC LIMIT 12",
-            (request.conversation_id,),
+            (conversation_id,),
         ).fetchall()
 
     messages = [
@@ -260,6 +271,14 @@ async def stream_chat(request: ChatRequest) -> StreamingResponse:
     ]
 
     async def generate():
+        if recovered_conversation:
+            yield sse_event("conversation", {
+                "id": conversation_id,
+                "title": title,
+                "created_at": timestamp,
+                "updated_at": timestamp,
+            })
+
         answer_parts: list[str] = []
         try:
             async with httpx.AsyncClient(timeout=httpx.Timeout(180.0), headers={"ngrok-skip-browser-warning": "1"}) as client:
@@ -298,11 +317,11 @@ async def stream_chat(request: ChatRequest) -> StreamingResponse:
                 connection.execute(
                     "INSERT INTO messages "
                     "(conversation_id, role, content, created_at) VALUES (?, 'assistant', ?, ?)",
-                    (request.conversation_id, answer, finished_at),
+                    (conversation_id, answer, finished_at),
                 )
                 connection.execute(
                     "UPDATE conversations SET updated_at = ? WHERE id = ?",
-                    (finished_at, request.conversation_id),
+                    (finished_at, conversation_id),
                 )
             yield sse_event("done", {"ok": True})
         except (httpx.HTTPError, json.JSONDecodeError, OSError):
