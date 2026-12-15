@@ -284,20 +284,33 @@ function App() {
         return;
       }
 
-      const response = await fetch(API_BASE + "/chat/stream", {
+      const sendToChatEndpoint = (id) => fetch(API_BASE + "/chat/stream", {
         method: "POST",
         headers: { "Content-Type": "application/json", "ngrok-skip-browser-warning": "1" },
-        body: JSON.stringify({ conversation_id: conversationId, message: text }),
+        body: JSON.stringify({ conversation_id: id, message: text }),
       });
+      let response = await sendToChatEndpoint(conversationId);
+      let errorBody = null;
       if (!response.ok) {
-        let message = "The message could not be sent.";
-        try {
-          const body = await response.json();
-          message = body.detail || message;
-        } catch {
-          // Use the fallback for a non-JSON error response.
+        try { errorBody = await response.json(); } catch { /* Use the fallback below. */ }
+        if (response.status === 404 && errorBody?.detail === "Conversation not found") {
+          const replacement = await api("/conversations", { method: "POST" });
+          conversationId = replacement.id;
+          if (replacement.id !== activeConversationId) skipNextLoadRef.current = replacement.id;
+          setConversations((items) => [
+            replacement,
+            ...items.filter((item) => item.id !== replacement.id),
+          ]);
+          setActiveConversationId(replacement.id);
+          response = await sendToChatEndpoint(conversationId);
+          errorBody = null;
+          if (!response.ok) {
+            try { errorBody = await response.json(); } catch { /* Use the fallback below. */ }
+          }
         }
-        throw new Error(message);
+        if (!response.ok) {
+          throw new Error(errorBody?.detail || "The message could not be sent.");
+        }
       }
       if (!response.body) throw new Error("This browser does not support streamed responses.");
 
