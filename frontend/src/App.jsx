@@ -25,8 +25,10 @@ import {
   Zap,
 } from "lucide-react";
 
-const API_BASE = import.meta.env.VITE_API_BASE_URL
+const DEFAULT_API_BASE = import.meta.env.VITE_API_BASE_URL
   || (import.meta.env.PROD ? "https://max-power-ai.onrender.com/api" : "/api");
+const LOCAL_API_BASE = "http://127.0.0.1:8000/api";
+let API_BASE = DEFAULT_API_BASE;
 const IMAGE_API_BASE = import.meta.env.VITE_IMAGE_API_URL || "https://max-power-ai-images.harinaths1312.workers.dev";
 
 async function api(path, options) {
@@ -97,6 +99,8 @@ function App() {
   const [pinnedIds, setPinnedIds] = useState(() => readLocal("maxpower.pinned", []));
   const [loadError, setLoadError] = useState("");
   const [streamError, setStreamError] = useState("");
+  const [apiReady, setApiReady] = useState(false);
+  const [usingLocalApi, setUsingLocalApi] = useState(false);
   const textareaRef = useRef(null);
   const recognitionRef = useRef(null);
   const scrollRef = useRef(null);
@@ -118,6 +122,31 @@ function App() {
 
   useEffect(() => {
     let cancelled = false;
+    async function selectApi() {
+      try {
+        const response = await fetch(LOCAL_API_BASE + "/health", {
+          mode: "cors",
+          cache: "no-store",
+          targetAddressSpace: "loopback",
+        });
+        const health = await response.json();
+        if (!cancelled && response.ok && health.status === "ok") {
+          API_BASE = LOCAL_API_BASE;
+          setUsingLocalApi(true);
+        }
+      } catch {
+        // Use the configured remote API when this browser cannot reach the local companion.
+      } finally {
+        if (!cancelled) setApiReady(true);
+      }
+    }
+    selectApi();
+    return () => { cancelled = true; };
+  }, []);
+
+  useEffect(() => {
+    if (!apiReady) return undefined;
+    let cancelled = false;
     api("/conversations")
       .then((items) => {
         if (cancelled) return;
@@ -128,9 +157,10 @@ function App() {
         if (!cancelled) setLoadError(error.message);
       });
     return () => { cancelled = true; };
-  }, []);
+  }, [apiReady]);
 
   useEffect(() => {
+    if (!apiReady) return undefined;
     if (activeConversationId === null) {
       setMessages([]);
       setIsLoadingHistory(false);
@@ -161,7 +191,7 @@ function App() {
         if (!cancelled) setIsLoadingHistory(false);
       });
     return () => { cancelled = true; };
-  }, [activeConversationId]);
+  }, [activeConversationId, apiReady]);
 
   useEffect(() => {
     if (scrollRef.current) scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
@@ -219,7 +249,7 @@ function App() {
   async function sendMessage(overrideText) {
     const text = (overrideText === undefined ? input : overrideText).trim();
     const generateImage = imageMode || isImageGenerationRequest(text);
-    if (!text || sendLockRef.current || isLoadingHistory) return;
+    if (!text || !apiReady || sendLockRef.current || isLoadingHistory) return;
     sendLockRef.current = true;
     setIsStreaming(true);
     setIsGeneratingImage(generateImage);
@@ -617,7 +647,7 @@ function App() {
             <span className="top-title">{activeConversation?.title || (activeSection === "new" ? "New conversation" : activeSectionTitle)}</span>
           </div>
           <div className="topbar-right">
-            <div className="model-pill"><span className="status-dot" />Qwen2.5 <span className="hidden sm:inline">· Local</span></div>
+            <div className="model-pill"><span className="status-dot" />Qwen2.5 <span className="hidden sm:inline">? {usingLocalApi ? "This PC" : "Remote"}</span></div>
           </div>
         </header>
 
@@ -639,7 +669,7 @@ function App() {
                       className="suggestion-card"
                       key={label}
                       onClick={() => sendMessage(prompt)}
-                      disabled={isStreaming}
+                      disabled={!apiReady || isStreaming}
                     >
                       <Icon size={16} />
                       <span>{label}</span>
@@ -714,7 +744,7 @@ function App() {
                 <button
                   className="send-button"
                   onClick={() => sendMessage()}
-                  disabled={!input.trim() || isStreaming || isLoadingHistory}
+                  disabled={!apiReady || !input.trim() || isStreaming || isLoadingHistory}
                   aria-label={isStreaming ? "Generating response" : "Send message"}
                   title="Send message"
                 >
